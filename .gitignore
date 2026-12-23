@@ -1,6 +1,6 @@
-/node_modules
-/dist
-/packages
-/coverage
-*.log
-.DS_Store
+/node_modules/
+/dist/
+/mtcord-v*-chromium.zip
+/mtcord-v*-firefox.zip
+/sha256sums.txt
+/.private/

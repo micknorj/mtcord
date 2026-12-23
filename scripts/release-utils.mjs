@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, relative, resolve, posix } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,8 +8,16 @@ export const version = JSON.parse(readFileSync(resolve(root, "package.json"), "u
 if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`Invalid release version: ${version}`);
 export const targets = ["chromium", "firefox"];
 
+export function designHashes(files) {
+  return ["base.css", "tools.css"].map(name => {
+    const bytes = files["assets/" + name];
+    if (!bytes?.length) throw new Error("Missing design stylesheet: " + name);
+    return createHash("sha256").update(bytes).digest("hex") + "  assets/" + name + "\n";
+  }).join("");
+}
+
 export function collectFiles(directory) {
-  const files = {};
+  const files = Object.create(null);
   function walk(current) {
     for (const entry of readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       const path = resolve(current, entry.name);
@@ -25,7 +34,7 @@ export function verifyExtensionFiles(files, target) {
   if (!targets.includes(target)) throw new Error(`Unknown browser target: ${target}`);
   const decoder = new TextDecoder();
   const requireFile = (name) => {
-    if (typeof name !== "string" || name.startsWith("/") || name.split("/").some((part) => !part || part === "." || part === "..") || !(name in files)) {
+    if (typeof name !== "string" || name.startsWith("/") || name.split("/").some((part) => !part || part === "." || part === "..") || !Object.hasOwn(files, name)) {
       throw new Error(`Missing or invalid release file: ${name}`);
     }
     return decoder.decode(files[name]);
@@ -49,9 +58,22 @@ export function verifyExtensionFiles(files, target) {
   for (const script of manifest.content_scripts ?? []) for (const name of script.js ?? []) requireFile(name);
   for (const resource of manifest.web_accessible_resources ?? []) for (const name of resource.resources ?? []) requireFile(name);
   for (const match of requireFile("index.html").matchAll(/(?:src|href)="([^"]+)"/g)) requireFile(match[1].replace(/^\.?\//, ""));
-  for (const name of ["LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/react.txt", "licenses/react-dom.txt", "licenses/scheduler.txt", "licenses/fflate.txt"]) requireFile(name);
+  for (const name of ["LICENSE", "third-party-notices.md", "licenses/react.txt", "licenses/react-dom.txt", "licenses/scheduler.txt", "licenses/fflate.txt"]) requireFile(name);
+  const hashes = requireFile("design-sha256.txt");
+  if (hashes !== designHashes(files)) throw new Error("Shared design checksum mismatch");
+  for (const name of ["base.css", "tools.css"]) {
+    if (!requireFile("index.html").includes('href="./assets/' + name + '"')) throw new Error("Missing design link: " + name);
+    if (/url\s*\(|@import/i.test(requireFile("assets/" + name))) throw new Error("Unexpected design request");
+  }
+  requireFile("licenses/design.txt");
+  const packageFiles = new Set([
+    "design-sha256.txt", "licenses/design.txt",
+    "index.html", "manifest.json", "LICENSE", "third-party-notices.md",
+    "licenses/react.txt", "licenses/react-dom.txt", "licenses/scheduler.txt", "licenses/fflate.txt",
+  ]);
+  if (target === "chromium") packageFiles.add("service-worker-loader.js");
   for (const [name, bytes] of Object.entries(files)) {
-    if (name.includes("\\") || name.split("/").some((part) => part.startsWith(".")) || /(?:\.map|\.log|\.ts|\.tsx|\.zip)$/i.test(name) || /(?:^|\/)(?:tests|node_modules|src|package-lock\.json)(?:\/|$)/i.test(name)) {
+    if (!packageFiles.has(name) && !/^assets\/[\w.-]+\.(?:js|css)$/.test(name)) {
       throw new Error(`Development or private file in release: ${name}`);
     }
     if (name.endsWith(".js")) {

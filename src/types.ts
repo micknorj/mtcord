@@ -1,4 +1,3 @@
-export type Appearance = "system" | "light" | "dark";
 export type ScopeMode = "server" | "dm";
 export type AttachmentKind = "media" | "file";
 

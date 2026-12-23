@@ -26,7 +26,10 @@ export class ApiError extends Error {
 export class DiscordApi {
   private readonly token: string;
 
-  constructor(token: string) {
+  private readonly onRateLimit?: (waiting: boolean) => void;
+
+  constructor(token: string, onRateLimit?: (waiting: boolean) => void) {
+    this.onRateLimit = onRateLimit;
     this.token = token;
   }
 
@@ -34,7 +37,6 @@ export class DiscordApi {
     path: string,
     options: RequestInit = {},
     signal?: AbortSignal,
-    retryRateLimit = true,
   ): Promise<T> {
     for (;;) {
       const response = await fetch(`${API}${path}`, {
@@ -53,12 +55,17 @@ export class DiscordApi {
         return (await response.json()) as T;
       }
 
-      if (response.status === 429 && retryRateLimit) {
+      if (response.status === 429) {
         const body = (await response.json().catch(() => null)) as {
           retry_after?: number;
         } | null;
         const delay = Math.max(250, Math.ceil((body?.retry_after ?? 1) * 1000));
-        await abortableDelay(delay, signal);
+        this.onRateLimit?.(true);
+        try {
+          await abortableDelay(delay, signal);
+        } finally {
+          this.onRateLimit?.(false);
+        }
         continue;
       }
 
@@ -129,7 +136,6 @@ export class DiscordApi {
       `/channels/${channelId}/messages/${messageId}`,
       { method: "DELETE" },
       signal,
-      true,
     );
   }
 }
@@ -167,10 +173,14 @@ export function abortableDelay(milliseconds: number, signal?: AbortSignal): Prom
       reject(new DOMException("Cancelled", "AbortError"));
       return;
     }
-    const timer = globalThis.setTimeout(resolve, milliseconds);
-    signal?.addEventListener("abort", () => {
+    const timer = globalThis.setTimeout(() => {
+      signal?.removeEventListener("abort", cancel);
+      resolve();
+    }, milliseconds);
+    function cancel() {
       globalThis.clearTimeout(timer);
       reject(new DOMException("Cancelled", "AbortError"));
-    }, { once: true });
+    }
+    signal?.addEventListener("abort", cancel, { once: true });
   });
 }

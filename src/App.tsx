@@ -11,7 +11,6 @@ import {
   uniqueMessages,
 } from "./lib/utils";
 import type {
-  Appearance,
   AttachmentKind,
   Channel,
   DiscordUser,
@@ -39,7 +38,10 @@ interface SessionResponse {
 }
 
 export default function App() {
-  const [appearance, setAppearance] = useState<Appearance>("system");
+  const about = useRef<HTMLDialogElement>(null);
+  const confirmation = useRef<HTMLDialogElement>(null);
+  const [rateLimitWaits, setRateLimitWaits] = useState(0);
+  const [failed, setFailed] = useState(false);
   const [api, setApi] = useState<DiscordApi | null>(null);
   const [user, setUser] = useState<DiscordUser | null>(null);
   const [guilds, setGuilds] = useState<Guild[]>([]);
@@ -84,19 +86,14 @@ export default function App() {
     : "";
 
   useEffect(() => {
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const applyTheme = () => {
-      document.documentElement.dataset.theme = appearance === "system"
-        ? media.matches ? "dark" : "light"
-        : appearance;
-    };
-    const handleSystemChange = () => {
-      if (appearance === "system") applyTheme();
-    };
-    applyTheme();
-    media.addEventListener?.("change", handleSystemChange);
-    return () => media.removeEventListener?.("change", handleSystemChange);
-  }, [appearance]);
+    if (deleteCandidates) confirmation.current?.showModal();
+    else confirmation.current?.close();
+  }, [deleteCandidates]);
+
+  function reportError(error: unknown, detail?: string) {
+    setFailed(!(error instanceof DOMException && error.name === "AbortError"));
+    setStatus(errorMessage(error, detail));
+  }
 
   useEffect(() => {
     if (selectAllRef.current) {
@@ -106,7 +103,6 @@ export default function App() {
 
   useEffect(() => () => {
     operation.current?.abort();
-    setApi(null);
   }, []);
 
   function resetResults() {
@@ -123,12 +119,15 @@ export default function App() {
 
   async function connect() {
     setBusy(true);
+    setFailed(false);
     setFailures([]);
     setStatus("Connecting…");
     try {
       const response = await chrome.runtime.sendMessage({ type: "MTCORD_GET_SESSION" }) as SessionResponse;
       if (!response.ok || !response.token) throw new Error("Discord session expired.");
-      const nextApi = new DiscordApi(response.token);
+      const nextApi = new DiscordApi(response.token, waiting => {
+        setRateLimitWaits(count => count + (waiting ? 1 : -1));
+      });
       const controller = new AbortController();
       operation.current = controller;
       const [nextUser, nextGuilds, nextDms] = await Promise.all([
@@ -142,9 +141,10 @@ export default function App() {
       setDms(nextDms.filter((dm) => dm.type === 1 || dm.type === 3));
       setStatus("");
     } catch (error) {
+      operation.current?.abort();
       setApi(null);
       setUser(null);
-      setStatus(errorMessage(error));
+      reportError(error);
     } finally {
       operation.current = null;
       setBusy(false);
@@ -158,6 +158,7 @@ export default function App() {
     resetResults();
     if (!api || !nextGuildId) return;
     setBusy(true);
+    setFailed(false);
     const controller = new AbortController();
     operation.current = controller;
     try {
@@ -166,7 +167,7 @@ export default function App() {
         .filter((channel) => channel.type === 0 || channel.type === 5 || channel.type === 15)
         .sort((a, b) => (a.position ?? 0) - (b.position ?? 0)));
     } catch (error) {
-      setStatus(errorMessage(error));
+      reportError(error);
     } finally {
       operation.current = null;
       setBusy(false);
@@ -197,46 +198,28 @@ export default function App() {
     resetResults();
   }
 
-  async function search() {
-    if (!api || !user || !scope.channelIds.length) return;
+  async function search(nextPage?: SearchCursor) {
+    if (!api || !user || !scope.channelIds.length || busy) return;
     setBusy(true);
-    setFailures([]);
-    setSelectedIds(new Set());
-    setStatus("Searching…");
+    setFailed(false);
+    if (!nextPage) {
+      setFailures([]);
+      setSelectedIds(new Set());
+      setStatus("Searching…");
+    }
     const controller = new AbortController();
     operation.current = controller;
     try {
-      const page = await api.search(scope, criteria, user.id, { offset: 0 }, controller.signal);
+      const page = await api.search(scope, criteria, user.id, nextPage, controller.signal);
       const filtered = applyLocalFilters(page.messages, criteria, user.id);
-      setMessages(filtered);
+      setMessages(nextPage ? uniqueMessages([...messages, ...filtered]) : filtered);
       setCursor(page.cursor);
-      setDiscordTotal(page.total);
+      if (!nextPage) setDiscordTotal(page.total);
       setComplete(page.cursor === null);
       setSearched(true);
       setStatus("");
     } catch (error) {
-      setStatus(errorMessage(error));
-    } finally {
-      operation.current = null;
-      setBusy(false);
-    }
-  }
-
-  async function loadMore() {
-    if (!api || !user || !cursor) return;
-    setBusy(true);
-    const controller = new AbortController();
-    operation.current = controller;
-    try {
-      const page = await api.search(scope, criteria, user.id, cursor, controller.signal);
-      const filtered = applyLocalFilters(page.messages, criteria, user.id);
-      const nextMessages = uniqueMessages([...messages, ...filtered]);
-      setMessages(nextMessages);
-      setCursor(page.cursor);
-      setComplete(page.cursor === null);
-      setStatus("");
-    } catch (error) {
-      setStatus(errorMessage(error));
+      reportError(error);
     } finally {
       operation.current = null;
       setBusy(false);
@@ -272,6 +255,7 @@ export default function App() {
   ) {
     if (!api || !user || !searched || busy) return;
     setBusy(true);
+    setFailed(false);
     setFailures([]);
     const controller = new AbortController();
     operation.current = controller;
@@ -282,7 +266,7 @@ export default function App() {
         : resolved;
       await action(chosen, controller);
     } catch (error) {
-      setStatus(errorMessage(error));
+      reportError(error);
     } finally {
       operation.current = null;
       setBusy(false);
@@ -338,6 +322,7 @@ export default function App() {
     const candidates = deleteCandidates;
     setDeleteCandidates(null);
     setBusy(true);
+    setFailed(false);
     setFailures([]);
     const controller = new AbortController();
     operation.current = controller;
@@ -370,16 +355,11 @@ export default function App() {
       setFailures(deleteFailures);
     } catch (error) {
       setFailures(deleteFailures);
-      setStatus(errorMessage(error, `${deleted} deleted before cancellation`));
+      reportError(error, `${deleted} deleted before cancellation`);
     } finally {
       operation.current = null;
       setBusy(false);
     }
-  }
-
-  function cycleAppearance() {
-    const next: Appearance = appearance === "system" ? "light" : appearance === "light" ? "dark" : "system";
-    setAppearance(next);
   }
 
   function clearCriteria() {
@@ -389,15 +369,10 @@ export default function App() {
 
   return (
     <>
-      <div className="page">
-        <main className="app">
-        <header className="header">
-          <div className="header-copy">
-            <h1>MTcord</h1>
-          </div>
-          <button className="appearance" type="button" onClick={cycleAppearance} aria-label={`Appearance: ${appearance}. Change appearance`}>
-            Appearance · {capitalize(appearance)}
-          </button>
+      <main className="tool-panels">
+        <header className="tool-header">
+          <h1>MTcord</h1>
+          <button className="about-open" type="button" aria-label="About MTcord" onClick={() => about.current?.showModal()}>ⓘ</button>
         </header>
 
         <section className="shell" aria-label="MTcord message manager">
@@ -405,9 +380,9 @@ export default function App() {
             <div className="toolbar">
               <div className="toolbar-info">
                 <span className="toolbar-title">Controls</span>
-                <span className="toolbar-hint">{user ? user.global_name ?? user.username : "Not connected"}</span>
+                <span className="hint">{user ? user.global_name ?? user.username : "Not connected"}</span>
               </div>
-              <button type="button" className="btn subtle connect-button" onClick={() => void connect()} disabled={busy}>
+              <button type="button" className="btn subtle" onClick={() => void connect()} disabled={busy}>
                 {user ? "Reconnect" : "Connect"}
               </button>
             </div>
@@ -416,8 +391,8 @@ export default function App() {
               <section className="section">
                 <p className="section-heading">Scope</p>
                 <div className="scope-switch" aria-label="Scope">
-                  <button type="button" aria-pressed={mode === "server"} onClick={() => changeMode("server")}><strong>Server</strong><span>One server</span></button>
-                  <button type="button" aria-pressed={mode === "dm"} onClick={() => changeMode("dm")}><strong>Direct Message</strong><span>One conversation</span></button>
+                  <button type="button" className="category" aria-pressed={mode === "server"} onClick={() => changeMode("server")}><strong>Server</strong><span>One server</span></button>
+                  <button type="button" className="category" aria-pressed={mode === "dm"} onClick={() => changeMode("dm")}><strong>Direct Message</strong><span>One conversation</span></button>
                 </div>
 
                 {mode === "server" ? (
@@ -432,7 +407,7 @@ export default function App() {
 
                     {guildId && (
                       <div className="channels" aria-labelledby="channels-title">
-                        <div className="section-head compact-head">
+                        <div className="section-head">
                           <p className="field-title" id="channels-title">Channels</p>
                           <div className="compact-actions">
                             <button type="button" onClick={() => { setChannelIds(new Set(channels.map((channel) => channel.id))); resetResults(); }}>Select all</button>
@@ -476,9 +451,9 @@ export default function App() {
                   <div className="field"><label htmlFor="to-date">To date</label><input className="input" id="to-date" type="date" value={criteria.toDate} min={criteria.fromDate || undefined} onChange={(event) => updateCriteria("toDate", event.target.value)} /></div>
                 </div>
                 <div className="option-list">
-                  <div className="filter-row"><span>My messages only</span><label className="switch"><input type="checkbox" checked={criteria.myMessagesOnly} onChange={(event) => updateCriteria("myMessagesOnly", event.target.checked)} aria-label="My messages only" /><span className="track" /></label></div>
-                  <div className="filter-row"><span>Media</span><label className="switch"><input type="checkbox" checked={criteria.media} onChange={(event) => updateCriteria("media", event.target.checked)} aria-label="Media" /><span className="track" /></label></div>
-                  <div className="filter-row"><span>Files</span><label className="switch"><input type="checkbox" checked={criteria.files} onChange={(event) => updateCriteria("files", event.target.checked)} aria-label="Files" /><span className="track" /></label></div>
+                  <div className="row"><span>My messages only</span><label className="switch"><input type="checkbox" checked={criteria.myMessagesOnly} onChange={(event) => updateCriteria("myMessagesOnly", event.target.checked)} aria-label="My messages only" /></label></div>
+                  <div className="row"><span>Media</span><label className="switch"><input type="checkbox" checked={criteria.media} onChange={(event) => updateCriteria("media", event.target.checked)} aria-label="Media" /></label></div>
+                  <div className="row"><span>Files</span><label className="switch"><input type="checkbox" checked={criteria.files} onChange={(event) => updateCriteria("files", event.target.checked)} aria-label="Files" /></label></div>
                 </div>
               </section>
             </div>
@@ -493,7 +468,7 @@ export default function App() {
             <div className="output-toolbar">
               <div className="output-info">
                 <span className="output-label" id="results-title">Messages</span>
-                {resultSummary && <span className="output-hint">{resultSummary}</span>}
+                {resultSummary && <span className="hint">{resultSummary}</span>}
               </div>
               <div className="toolbar-actions">
                 <label className="select-all-control">
@@ -508,13 +483,13 @@ export default function App() {
                     <button type="button" onClick={() => void runAttachmentDownload("file")} disabled={!searched || busy}>Download Files</button>
                   </div>
                 </details>
-                <button className="btn subtle danger" type="button" onClick={() => void prepareDelete()} disabled={!searched || busy}>Delete</button>
+                <button className="btn danger" type="button" onClick={() => void prepareDelete()} disabled={!searched || busy}>Delete</button>
               </div>
             </div>
 
             <div className="results-body">
               {failures.length > 0 && (
-                <details className="failures">
+                <details className="failures error">
                   <summary>View {failures.length} failure{failures.length === 1 ? "" : "s"}</summary>
                   <ul>{failures.map((failure, index) => <li key={`${failure.item}-${index}`}><span>{failure.item}</span><span>{failure.reason}</span></li>)}</ul>
                 </details>
@@ -539,36 +514,43 @@ export default function App() {
                 ))}
               </div>
 
-              {cursor && !busy && <button type="button" className="btn load-more" onClick={() => void loadMore()}>Load more</button>}
+              {cursor && !busy && <button type="button" className="btn" onClick={() => void search(cursor)}>Load more</button>}
             </div>
 
             {(status || busy) && (
               <div className="output-actions" aria-live="polite">
-                <span className="action-msg">{status}</span>
+                <span className={rateLimitWaits > 0 ? "warning" : failed || failures.length ? "error" : undefined}>
+                  {rateLimitWaits > 0 ? "Discord rate limit reached. Waiting to retry…" : status}
+                </span>
                 {busy && <button type="button" className="btn subtle" onClick={() => operation.current?.abort()}>Cancel</button>}
               </div>
             )}
           </section>
         </section>
+      </main>
 
-          <p className="local-note">This extension accesses Discord data only as required for the actions you request. Message data and credentials are not collected or sent to services operated by MTcord.</p>
-        </main>
-      </div>
-
-      <footer className="site-credit">© 2026 micknorj · Mick&apos;s Tools · <a href="https://github.com/micknorj" target="_blank" rel="noopener noreferrer">GitHub</a></footer>
-
-      {deleteCandidates && (
-        <div className="modal-backdrop" role="presentation">
-          <div className="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="delete-title">
-            <h2 id="delete-title">Delete {deleteCandidates.length} messages?</h2>
-            <p>These messages will be permanently deleted from Discord. This action cannot be undone.</p>
-            <div className="dialog-actions">
-              <button type="button" className="btn subtle" onClick={() => setDeleteCandidates(null)}>Cancel</button>
-              <button type="button" className="btn delete-confirm" onClick={() => void confirmDelete()}>Delete {deleteCandidates.length} messages</button>
-            </div>
-          </div>
+      <dialog ref={about} className="about" aria-label="About MTcord" onCancel={event => event.preventDefault()}>
+        <button className="about-close" type="button" aria-label="Close" onClick={() => about.current?.close()}>×</button>
+        <div className="about-copy">
+          <p>MTcord lets you search, export and delete your Discord messages.</p>
+          <p>Connect reads your Discord session and sends requests directly to Discord. Attachment previews and downloads contact Discord’s media servers. Session details and results stay in memory until this tab closes. Styles are bundled.</p>
+          <p>Discord restricts <a href="https://support.discord.com/hc/en-us/articles/115002192352" target="_blank" rel="noreferrer">normal-account automation</a>. MTcord is independent of Discord.</p>
+          <p>© 2026 micknorj · Mick’s Tools · <a href="https://github.com/micknorj/mtcord" target="_blank" rel="noreferrer">GitHub</a></p>
         </div>
-      )}
+      </dialog>
+
+      <dialog ref={confirmation} className="confirm-dialog" aria-labelledby="delete-title" onCancel={() => setDeleteCandidates(null)}>
+        {deleteCandidates && (
+          <>
+            <h2 id="delete-title">Delete {deleteCandidates.length} {deleteCandidates.length === 1 ? "message" : "messages"}?</h2>
+            <p className="warning">These messages will be permanently deleted from Discord. This action cannot be undone.</p>
+            <div className="dialog-actions">
+              <button type="button" className="button" onClick={() => setDeleteCandidates(null)}>Cancel</button>
+              <button type="button" className="button danger" onClick={() => void confirmDelete()}>Delete {deleteCandidates.length} {deleteCandidates.length === 1 ? "message" : "messages"}</button>
+            </div>
+          </>
+        )}
+      </dialog>
     </>
   );
 }
@@ -614,8 +596,4 @@ function errorMessage(error: unknown, cancellationDetail = "Operation cancelled"
   if (error instanceof DOMException && error.name === "AbortError") return cancellationDetail;
   if (error instanceof ApiError && error.status === 401) return "Discord session expired.";
   return error instanceof Error ? error.message : "The operation could not be completed.";
-}
-
-function capitalize(value: string): string {
-  return value.charAt(0).toUpperCase() + value.slice(1);
 }

@@ -10,6 +10,8 @@ MTcord uses different naming, branding, interface code and a reduced feature set
 
 ## Runtime dependencies
 
+- [Shared design](https://github.com/micknorj/design) — MIT License, bundled in `licenses/design.txt`
+
 - [React](https://react.dev/) — MIT License
 - [React DOM](https://react.dev/) — MIT License
 - [React Scheduler](https://github.com/facebook/react/tree/main/packages/scheduler) — MIT License (included through React DOM)
