@@ -1,13 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState, useEffect } from "react";
+import { AboutDialog } from "./components/AboutDialog";
+import { ConfirmDeleteDialog } from "./components/ConfirmDeleteDialog";
+import { ControlsPanel } from "./components/ControlsPanel";
+import { ResultsPanel } from "./components/ResultsPanel";
 import { abortableDelay, ApiError, DiscordApi } from "./lib/api";
 import { downloadAttachments, exportJson, type ExportContext } from "./lib/export";
+import { requestDiscordSession } from "./lib/session";
 import {
   applyLocalFilters,
-  attachmentKind,
-  channelLabel,
+  buildChannelMap,
   deletionCandidates,
-  formatBytes,
-  safeDiscordUrl,
   uniqueMessages,
 } from "./lib/utils";
 import type {
@@ -32,21 +34,31 @@ const EMPTY_CRITERIA: SearchCriteria = {
   files: false,
 };
 
-interface SessionResponse {
-  ok: boolean;
-  token?: string;
+function mergeChannelList(existing: Channel[], incoming: Channel[]): Channel[] {
+  if (incoming.length === 0) return existing;
+  const merged = new Map<string, Channel>();
+  for (const channel of existing) merged.set(channel.id, channel);
+  for (const channel of incoming) merged.set(channel.id, channel);
+  return [...merged.values()];
+}
+
+function cursorKey(cursor: SearchCursor): string {
+  return `${cursor.offset}:${cursor.before ?? ""}`;
 }
 
 export default function App() {
-  const about = useRef<HTMLDialogElement>(null);
-  const confirmation = useRef<HTMLDialogElement>(null);
+  const aboutRef = useRef<HTMLDialogElement>(null);
+  const operation = useRef<AbortController | null>(null);
+
   const [rateLimitWaits, setRateLimitWaits] = useState(0);
+  const [indexingWaits, setIndexingWaits] = useState(0);
   const [failed, setFailed] = useState(false);
   const [api, setApi] = useState<DiscordApi | null>(null);
   const [user, setUser] = useState<DiscordUser | null>(null);
   const [guilds, setGuilds] = useState<Guild[]>([]);
   const [dms, setDms] = useState<Channel[]>([]);
   const [channels, setChannels] = useState<Channel[]>([]);
+  const [knownChannels, setKnownChannels] = useState<Channel[]>([]);
   const [mode, setMode] = useState<ScopeMode>("server");
   const [guildId, setGuildId] = useState("");
   const [dmId, setDmId] = useState("");
@@ -62,48 +74,58 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [failures, setFailures] = useState<OperationFailure[]>([]);
   const [deleteCandidates, setDeleteCandidates] = useState<Message[] | null>(null);
-  const operation = useRef<AbortController | null>(null);
-  const selectAllRef = useRef<HTMLInputElement>(null);
 
-  const selectedGuild = guilds.find((guild) => guild.id === guildId) ?? null;
-  const selectedDm = dms.find((dm) => dm.id === dmId) ?? null;
-  const selectedChannels = mode === "server"
-    ? channels.filter((channel) => channelIds.has(channel.id))
-    : selectedDm ? [selectedDm] : [];
+  const selectedGuild = useMemo(
+    () => guilds.find((guild) => guild.id === guildId) ?? null,
+    [guildId, guilds],
+  );
+  const selectedDm = useMemo(
+    () => dms.find((dm) => dm.id === dmId) ?? null,
+    [dmId, dms],
+  );
+  const selectedChannels = useMemo(
+    () => (mode === "server"
+      ? channels.filter((channel) => channelIds.has(channel.id))
+      : selectedDm ? [selectedDm] : []),
+    [channelIds, channels, mode, selectedDm],
+  );
+  const selectedChannelIds = useMemo(
+    () => new Set(selectedChannels.map((channel) => channel.id)),
+    [selectedChannels],
+  );
+  const channelMap = useMemo(
+    () => buildChannelMap([...knownChannels, ...dms]),
+    [dms, knownChannels],
+  );
   const scope = useMemo<SearchScope>(() => ({
     mode,
     guildId: mode === "server" ? guildId : undefined,
     channelIds: mode === "server" ? [...channelIds] : dmId ? [dmId] : [],
   }), [channelIds, dmId, guildId, mode]);
-  const exportContext: ExportContext = {
-    guild: mode === "server" ? selectedGuild : null,
-    channels: selectedChannels,
-  };
+
   const allSelected = complete && messages.length > 0 && selectedIds.size === messages.length;
   const canSearch = Boolean(api && user && scope.channelIds.length && !busy);
   const resultSummary = searched
     ? `${complete ? `${messages.length} results` : `${messages.length} loaded`}${selectedIds.size ? ` · ${selectedIds.size} selected` : ""}`
     : "";
 
-  useEffect(() => {
-    if (deleteCandidates) confirmation.current?.showModal();
-    else confirmation.current?.close();
-  }, [deleteCandidates]);
+  useEffect(() => () => {
+    operation.current?.abort();
+  }, []);
+
+  function buildExportContext(allChannels: Channel[]): ExportContext {
+    const ordered = mergeChannelList(selectedChannels, allChannels);
+    return {
+      guild: mode === "server" ? selectedGuild : null,
+      channels: ordered,
+      channelMap: buildChannelMap(ordered),
+    };
+  }
 
   function reportError(error: unknown, detail?: string) {
     setFailed(!(error instanceof DOMException && error.name === "AbortError"));
     setStatus(errorMessage(error, detail));
   }
-
-  useEffect(() => {
-    if (selectAllRef.current) {
-      selectAllRef.current.indeterminate = selectedIds.size > 0 && !allSelected;
-    }
-  }, [allSelected, selectedIds]);
-
-  useEffect(() => () => {
-    operation.current?.abort();
-  }, []);
 
   function resetResults() {
     operation.current?.abort();
@@ -115,18 +137,33 @@ export default function App() {
     setSearched(false);
     setFailures([]);
     setStatus("");
+    setFailed(false);
   }
 
   async function connect() {
     setBusy(true);
     setFailed(false);
     setFailures([]);
+    setRateLimitWaits(0);
+    setIndexingWaits(0);
     setStatus("Connecting…");
     try {
-      const response = await chrome.runtime.sendMessage({ type: "MTCORD_GET_SESSION" }) as SessionResponse;
-      if (!response.ok || !response.token) throw new Error("Discord session expired.");
-      const nextApi = new DiscordApi(response.token, waiting => {
-        setRateLimitWaits(count => count + (waiting ? 1 : -1));
+      const response = await requestDiscordSession();
+      if (!response.ok) {
+        setApi(null);
+        setUser(null);
+        setFailed(true);
+        setStatus(response.message);
+        return;
+      }
+
+      const nextApi = new DiscordApi(response.token, {
+        onRateLimit: (waiting) => {
+          setRateLimitWaits((count) => Math.max(0, count + (waiting ? 1 : -1)));
+        },
+        onIndexing: (waiting) => {
+          setIndexingWaits((count) => Math.max(0, count + (waiting ? 1 : -1)));
+        },
       });
       const controller = new AbortController();
       operation.current = controller;
@@ -155,6 +192,7 @@ export default function App() {
     setGuildId(nextGuildId);
     setChannelIds(new Set());
     setChannels([]);
+    setKnownChannels([]);
     resetResults();
     if (!api || !nextGuildId) return;
     setBusy(true);
@@ -162,10 +200,18 @@ export default function App() {
     const controller = new AbortController();
     operation.current = controller;
     try {
-      const found = await api.channels(nextGuildId, controller.signal);
-      setChannels(found
+      const [foundChannels, foundThreads] = await Promise.all([
+        api.channels(nextGuildId, controller.signal),
+        api.activeThreads(nextGuildId, controller.signal).catch((error: unknown) => {
+          if (error instanceof DOMException && error.name === "AbortError") throw error;
+          return [] as Channel[];
+        }),
+      ]);
+      const selectable = foundChannels
         .filter((channel) => channel.type === 0 || channel.type === 5 || channel.type === 15)
-        .sort((a, b) => (a.position ?? 0) - (b.position ?? 0)));
+        .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+      setChannels(selectable);
+      setKnownChannels(mergeChannelList(foundChannels, foundThreads));
     } catch (error) {
       reportError(error);
     } finally {
@@ -179,6 +225,7 @@ export default function App() {
     setGuildId("");
     setDmId("");
     setChannels([]);
+    setKnownChannels([]);
     setChannelIds(new Set());
     resetResults();
   }
@@ -198,6 +245,34 @@ export default function App() {
     resetResults();
   }
 
+  async function resolveMissingChannels(
+    client: DiscordApi,
+    targetMessages: readonly Message[],
+    existingMap: Map<string, Channel>,
+    signal: AbortSignal,
+  ): Promise<Channel[]> {
+    const missingIds: string[] = [];
+    const seen = new Set<string>();
+    for (const message of targetMessages) {
+      if (!existingMap.has(message.channel_id) && !seen.has(message.channel_id)) {
+        seen.add(message.channel_id);
+        missingIds.push(message.channel_id);
+        if (missingIds.length >= 10) break;
+      }
+    }
+    if (missingIds.length === 0) return [];
+    const resolved: Channel[] = [];
+    for (const missingId of missingIds) {
+      if (signal.aborted) throw new DOMException("Cancelled", "AbortError");
+      const found = await client.channel(missingId, signal);
+      if (found) {
+        existingMap.set(found.id, found);
+        resolved.push(found);
+      }
+    }
+    return resolved;
+  }
+
   async function search(nextPage?: SearchCursor) {
     if (!api || !user || !scope.channelIds.length || busy) return;
     setBusy(true);
@@ -212,6 +287,18 @@ export default function App() {
     try {
       const page = await api.search(scope, criteria, user.id, nextPage, controller.signal);
       const filtered = applyLocalFilters(page.messages, criteria, user.id);
+      const localMap = buildChannelMap([...knownChannels, ...dms, ...page.threads]);
+      const extraChannels = await resolveMissingChannels(
+        api,
+        filtered,
+        localMap,
+        controller.signal,
+      );
+      if (page.threads.length > 0 || extraChannels.length > 0) {
+        setKnownChannels((current) =>
+          mergeChannelList(current, [...page.threads, ...extraChannels]),
+        );
+      }
       setMessages(nextPage ? uniqueMessages([...messages, ...filtered]) : filtered);
       setCursor(page.cursor);
       if (!nextPage) setDiscordTotal(page.total);
@@ -226,31 +313,59 @@ export default function App() {
     }
   }
 
-  async function resolveAll(controller: AbortController): Promise<Message[]> {
+  async function resolveAll(
+    controller: AbortController,
+  ): Promise<{ messages: Message[]; known: Channel[] }> {
     if (!api || !user) throw new Error("Discord session is unavailable.");
-    if (complete) return messages;
+    const currentKnown = mergeChannelList(knownChannels, dms);
+    if (complete) return { messages, known: currentKnown };
+
+    const accumulated = new Map<string, Message>();
+    for (const message of messages) accumulated.set(message.id, message);
+
+    const threadMap = new Map<string, Channel>();
+    for (const channel of currentKnown) threadMap.set(channel.id, channel);
+
+    const seenCursors = new Set<string>();
     let nextCursor = cursor;
-    let resolved = messages;
     let checked = messages.length;
+
     while (nextCursor) {
+      const key = cursorKey(nextCursor);
+      if (seenCursors.has(key)) break;
+      seenCursors.add(key);
+
       const page = await api.search(scope, criteria, user.id, nextCursor, controller.signal);
+      for (const thread of page.threads) threadMap.set(thread.id, thread);
+
+      if (page.messages.length === 0) break;
+
       checked += page.messages.length;
-      resolved = uniqueMessages([
-        ...resolved,
-        ...applyLocalFilters(page.messages, criteria, user.id),
-      ]);
+      const filtered = applyLocalFilters(page.messages, criteria, user.id);
+      for (const message of filtered) accumulated.set(message.id, message);
+
       nextCursor = page.cursor;
-      setStatus(`Resolving all matches · ${checked} of ${discordTotal} checked`);
+      const totalLabel = Math.max(discordTotal, checked);
+      setStatus(`Resolving all matches · ${checked} of ${totalLabel} checked`);
     }
+
+    const resolved = uniqueMessages([...accumulated.values()]);
+    await resolveMissingChannels(api, resolved, threadMap, controller.signal);
+    const mergedKnown = [...threadMap.values()];
+    setKnownChannels(mergedKnown);
     setMessages(resolved);
     setCursor(null);
     setComplete(true);
     setStatus("");
-    return resolved;
+    return { messages: resolved, known: mergedKnown };
   }
 
   async function withCompleteSet(
-    action: (resolved: Message[], controller: AbortController) => Promise<void>,
+    action: (
+      resolved: Message[],
+      context: ExportContext,
+      controller: AbortController,
+    ) => Promise<void>,
     respectSelection = true,
   ) {
     if (!api || !user || !searched || busy) return;
@@ -260,11 +375,11 @@ export default function App() {
     const controller = new AbortController();
     operation.current = controller;
     try {
-      const resolved = await resolveAll(controller);
+      const { messages: resolved, known } = await resolveAll(controller);
       const chosen = respectSelection && selectedIds.size
         ? resolved.filter((message) => selectedIds.has(message.id))
         : resolved;
-      await action(chosen, controller);
+      await action(chosen, buildExportContext(known), controller);
     } catch (error) {
       reportError(error);
     } finally {
@@ -285,25 +400,35 @@ export default function App() {
   }
 
   async function runJsonExport() {
-    await withCompleteSet(async (resolved) => {
+    await withCompleteSet(async (resolved, context, controller) => {
       if (!resolved.length) throw new Error("No messages are available to export.");
-      exportJson(resolved, exportContext);
+      setStatus(`Exporting ${resolved.length} messages…`);
+      await exportJson(resolved, context, controller.signal);
       setStatus(`${resolved.length} messages exported`);
     });
   }
 
   async function runAttachmentDownload(kind: AttachmentKind) {
-    await withCompleteSet(async (resolved, controller) => {
+    await withCompleteSet(async (resolved, context, controller) => {
+      if (!api) throw new Error("Discord session is unavailable.");
       const label = kind === "media" ? "media files" : "files";
       const result = await downloadAttachments(
         resolved,
-        exportContext,
+        context,
         kind,
         controller.signal,
-        (done, total, failed) => setStatus(`${done} of ${total} ${label} downloaded${failed ? ` · ${failed} failed` : ""}`),
+        (done, total, failedCount) =>
+          setStatus(
+            `${done} of ${total} ${label} downloaded${failedCount ? ` · ${failedCount} failed` : ""}`,
+          ),
+        {
+          refreshUrls: (urls, signal) => api.refreshAttachmentUrls(urls, signal),
+        },
       );
       setFailures(result.failures);
-      if (!result.completed && !result.failures.length) setStatus(`No matching ${label} found.`);
+      if (!result.completed && !result.failures.length) {
+        setStatus(`No matching ${label} found.`);
+      }
     });
   }
 
@@ -311,7 +436,9 @@ export default function App() {
     await withCompleteSet(async (resolved) => {
       if (!user) return;
       const candidates = deletionCandidates(resolved, user.id);
-      if (!candidates.length) throw new Error("No selected or matching messages belong to you.");
+      if (!candidates.length) {
+        throw new Error("No deletable messages belonging to you were found.");
+      }
       setDeleteCandidates(candidates);
       setStatus("");
     });
@@ -328,8 +455,10 @@ export default function App() {
     operation.current = controller;
     const deleteFailures: OperationFailure[] = [];
     let deleted = 0;
+
     try {
-      for (const message of candidates) {
+      for (let index = 0; index < candidates.length; index += 1) {
+        const message = candidates[index];
         if (controller.signal.aborted) throw new DOMException("Cancelled", "AbortError");
         if (message.author.id !== user.id) {
           deleteFailures.push({ item: message.id, reason: "Ownership validation failed" });
@@ -340,16 +469,24 @@ export default function App() {
           deleted += 1;
           setMessages((current) => current.filter((item) => item.id !== message.id));
           setSelectedIds((current) => {
+            if (!current.has(message.id)) return current;
             const next = new Set(current);
             next.delete(message.id);
             return next;
           });
-          setStatus(`${deleted} of ${candidates.length} deleted${deleteFailures.length ? ` · ${deleteFailures.length} failed` : ""}`);
-          if (deleted < candidates.length) await abortableDelay(750, controller.signal);
+          setStatus(
+            `${deleted} of ${candidates.length} deleted${deleteFailures.length ? ` · ${deleteFailures.length} failed` : ""}`,
+          );
+          if (index < candidates.length - 1) {
+            await abortableDelay(750, controller.signal);
+          }
         } catch (error) {
           if (error instanceof DOMException && error.name === "AbortError") throw error;
+          if (error instanceof ApiError && error.status === 401) throw error;
           deleteFailures.push({ item: message.id, reason: errorMessage(error) });
-          setStatus(`${deleted} of ${candidates.length} deleted · ${deleteFailures.length} failed`);
+          setStatus(
+            `${deleted} of ${candidates.length} deleted · ${deleteFailures.length} failed`,
+          );
         }
       }
       setFailures(deleteFailures);
@@ -367,233 +504,113 @@ export default function App() {
     resetResults();
   }
 
+  const handleToggleSelect = useCallback((messageId: string, checked: boolean) => {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (checked) next.add(messageId);
+      else next.delete(messageId);
+      return next;
+    });
+  }, []);
+
+  const handleCancelOperation = useCallback(() => {
+    operation.current?.abort();
+  }, []);
+
   return (
     <>
       <main className="tool-panels">
         <header className="tool-header">
           <h1>MTcord</h1>
-          <button className="about-open" type="button" aria-label="About MTcord" onClick={() => about.current?.showModal()}>ⓘ</button>
+          <button
+            className="about-open"
+            type="button"
+            aria-label="About MTcord"
+            onClick={() => aboutRef.current?.showModal()}
+          >
+            ⓘ
+          </button>
         </header>
 
         <section className="shell" aria-label="MTcord message manager">
-          <aside className="panel controls" aria-label="Search controls">
-            <div className="toolbar">
-              <div className="toolbar-info">
-                <span className="toolbar-title">Controls</span>
-                <span className="hint">{user ? user.global_name ?? user.username : "Not connected"}</span>
-              </div>
-              <button type="button" className="btn subtle" onClick={() => void connect()} disabled={busy}>
-                {user ? "Reconnect" : "Connect"}
-              </button>
-            </div>
+          <ControlsPanel
+            user={user}
+            mode={mode}
+            guilds={guilds}
+            dms={dms}
+            channels={channels}
+            guildId={guildId}
+            dmId={dmId}
+            channelIds={channelIds}
+            criteria={criteria}
+            busy={busy}
+            canSearch={canSearch}
+            onConnect={() => void connect()}
+            onModeChange={changeMode}
+            onGuildChange={(nextGuildId) => void changeGuild(nextGuildId)}
+            onDmChange={(nextDmId) => {
+              setDmId(nextDmId);
+              resetResults();
+            }}
+            onToggleChannel={toggleChannel}
+            onSelectAllChannels={() => {
+              setChannelIds(new Set(channels.map((channel) => channel.id)));
+              resetResults();
+            }}
+            onClearChannels={() => {
+              setChannelIds(new Set());
+              resetResults();
+            }}
+            onCriteriaChange={updateCriteria}
+            onClear={clearCriteria}
+            onSearch={() => void search()}
+          />
 
-            <div className="controls-body">
-              <section className="section">
-                <p className="section-heading">Scope</p>
-                <div className="scope-switch" aria-label="Scope">
-                  <button type="button" className="category" aria-pressed={mode === "server"} onClick={() => changeMode("server")}><strong>Server</strong><span>One server</span></button>
-                  <button type="button" className="category" aria-pressed={mode === "dm"} onClick={() => changeMode("dm")}><strong>Direct Message</strong><span>One conversation</span></button>
-                </div>
-
-                {mode === "server" ? (
-                  <>
-                    <div className="field">
-                      <label htmlFor="server">Server</label>
-                      <select className="select" id="server" value={guildId} onChange={(event) => void changeGuild(event.target.value)} disabled={!user || busy}>
-                        <option value="">Choose server</option>
-                        {guilds.map((guild) => <option key={guild.id} value={guild.id}>{guild.name}</option>)}
-                      </select>
-                    </div>
-
-                    {guildId && (
-                      <div className="channels" aria-labelledby="channels-title">
-                        <div className="section-head">
-                          <p className="field-title" id="channels-title">Channels</p>
-                          <div className="compact-actions">
-                            <button type="button" onClick={() => { setChannelIds(new Set(channels.map((channel) => channel.id))); resetResults(); }}>Select all</button>
-                            <button type="button" onClick={() => { setChannelIds(new Set()); resetResults(); }}>Clear</button>
-                          </div>
-                        </div>
-                        <div className="channel-list">
-                          {channels.length ? channels.map((channel) => (
-                            <label key={channel.id} className="check-row">
-                              <input type="checkbox" checked={channelIds.has(channel.id)} onChange={() => toggleChannel(channel.id)} />
-                              <span>#{channelLabel(channel)}</span>
-                            </label>
-                          )) : <p className="muted">No supported text channels found.</p>}
-                        </div>
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <div className="field">
-                    <label htmlFor="dm">Direct Message</label>
-                    <select className="select" id="dm" value={dmId} onChange={(event) => { setDmId(event.target.value); resetResults(); }} disabled={!user || busy}>
-                      <option value="">Choose conversation</option>
-                      {dms.map((dm) => <option key={dm.id} value={dm.id}>{channelLabel(dm)}</option>)}
-                    </select>
-                  </div>
-                )}
-              </section>
-
-              <section className="section">
-                <p className="section-heading">Search</p>
-                <div className="field">
-                  <label htmlFor="query">Message content</label>
-                  <input className="input" id="query" type="search" value={criteria.query} onChange={(event) => updateCriteria("query", event.target.value)} placeholder="Search messages…" />
-                </div>
-              </section>
-
-              <section className="section">
-                <p className="section-heading">Filters</p>
-                <div className="field-grid">
-                  <div className="field"><label htmlFor="from-date">From date</label><input className="input" id="from-date" type="date" value={criteria.fromDate} max={criteria.toDate || undefined} onChange={(event) => updateCriteria("fromDate", event.target.value)} /></div>
-                  <div className="field"><label htmlFor="to-date">To date</label><input className="input" id="to-date" type="date" value={criteria.toDate} min={criteria.fromDate || undefined} onChange={(event) => updateCriteria("toDate", event.target.value)} /></div>
-                </div>
-                <div className="option-list">
-                  <div className="row"><span>My messages only</span><label className="switch"><input type="checkbox" checked={criteria.myMessagesOnly} onChange={(event) => updateCriteria("myMessagesOnly", event.target.checked)} aria-label="My messages only" /></label></div>
-                  <div className="row"><span>Media</span><label className="switch"><input type="checkbox" checked={criteria.media} onChange={(event) => updateCriteria("media", event.target.checked)} aria-label="Media" /></label></div>
-                  <div className="row"><span>Files</span><label className="switch"><input type="checkbox" checked={criteria.files} onChange={(event) => updateCriteria("files", event.target.checked)} aria-label="Files" /></label></div>
-                </div>
-              </section>
-            </div>
-
-            <div className="actions">
-              <button className="btn subtle" type="button" onClick={clearCriteria} disabled={busy}>Clear</button>
-              <button className="btn primary" type="button" onClick={() => void search()} disabled={!canSearch}>Search</button>
-            </div>
-          </aside>
-
-          <section className="panel results" aria-labelledby="results-title">
-            <div className="output-toolbar">
-              <div className="output-info">
-                <span className="output-label" id="results-title">Messages</span>
-                {resultSummary && <span className="hint">{resultSummary}</span>}
-              </div>
-              <div className="toolbar-actions">
-                <label className="select-all-control">
-                  <input ref={selectAllRef} type="checkbox" checked={allSelected} onChange={() => void toggleSelectAll()} disabled={!searched || !messages.length || busy} />
-                  <span>{allSelected ? "All selected" : "Select all"}</span>
-                </label>
-                <details className="export-menu">
-                  <summary className="btn subtle" aria-label="Export options">Export</summary>
-                  <div className="menu-items">
-                    <button type="button" onClick={() => void runJsonExport()} disabled={!searched || busy}>Export JSON</button>
-                    <button type="button" onClick={() => void runAttachmentDownload("media")} disabled={!searched || busy}>Download Media</button>
-                    <button type="button" onClick={() => void runAttachmentDownload("file")} disabled={!searched || busy}>Download Files</button>
-                  </div>
-                </details>
-                <button className="btn danger" type="button" onClick={() => void prepareDelete()} disabled={!searched || busy}>Delete</button>
-              </div>
-            </div>
-
-            <div className="results-body">
-              {failures.length > 0 && (
-                <details className="failures error">
-                  <summary>View {failures.length} failure{failures.length === 1 ? "" : "s"}</summary>
-                  <ul>{failures.map((failure, index) => <li key={`${failure.item}-${index}`}><span>{failure.item}</span><span>{failure.reason}</span></li>)}</ul>
-                </details>
-              )}
-
-              <div className={`message-list${messages.length === 0 ? " is-empty" : ""}`}>
-                {!searched && <p className="empty-state">Messages will appear here.</p>}
-                {searched && messages.length === 0 && !busy && <p className="empty-state">No messages match your search and filters.</p>}
-                {messages.map((message) => (
-                  <MessageRow
-                    key={message.id}
-                    message={message}
-                    channel={selectedChannels.find((channel) => channel.id === message.channel_id)}
-                    showChannel={mode === "server" && selectedChannels.length > 1}
-                    selected={selectedIds.has(message.id)}
-                    onSelect={(checked) => setSelectedIds((current) => {
-                      const next = new Set(current);
-                      if (checked) next.add(message.id); else next.delete(message.id);
-                      return next;
-                    })}
-                  />
-                ))}
-              </div>
-
-              {cursor && !busy && <button type="button" className="btn" onClick={() => void search(cursor)}>Load more</button>}
-            </div>
-
-            {(status || busy) && (
-              <div className="output-actions" aria-live="polite">
-                <span className={rateLimitWaits > 0 ? "warning" : failed || failures.length ? "error" : undefined}>
-                  {rateLimitWaits > 0 ? "Discord rate limit reached. Waiting to retry…" : status}
-                </span>
-                {busy && <button type="button" className="btn subtle" onClick={() => operation.current?.abort()}>Cancel</button>}
-              </div>
-            )}
-          </section>
+          <ResultsPanel
+            messages={messages}
+            selectedIds={selectedIds}
+            channelMap={channelMap}
+            selectedChannelIds={selectedChannelIds}
+            showChannelForAll={mode === "server" && selectedChannels.length > 1}
+            allSelected={allSelected}
+            resultSummary={resultSummary}
+            searched={searched}
+            busy={busy}
+            hasMore={Boolean(cursor)}
+            status={status}
+            failed={failed}
+            rateLimitWaits={rateLimitWaits}
+            indexingWaits={indexingWaits}
+            failures={failures}
+            onToggleSelectAll={() => void toggleSelectAll()}
+            onToggleSelect={handleToggleSelect}
+            onExportJson={() => void runJsonExport()}
+            onDownloadMedia={() => void runAttachmentDownload("media")}
+            onDownloadFiles={() => void runAttachmentDownload("file")}
+            onPrepareDelete={() => void prepareDelete()}
+            onLoadMore={() => {
+              if (cursor) void search(cursor);
+            }}
+            onCancel={handleCancelOperation}
+          />
         </section>
       </main>
 
-      <dialog ref={about} className="about" aria-label="About MTcord" onCancel={event => event.preventDefault()}>
-        <button className="about-close" type="button" aria-label="Close" onClick={() => about.current?.close()}>×</button>
-        <div className="about-copy">
-          <p>MTcord lets you search, export and delete your Discord messages.</p>
-          <p>Connect reads your Discord session and sends requests directly to Discord. Attachment previews and downloads contact Discord’s media servers. Session details and results stay in memory until this tab closes. Styles are bundled.</p>
-          <p>Discord restricts <a href="https://support.discord.com/hc/en-us/articles/115002192352" target="_blank" rel="noreferrer">normal-account automation</a>. MTcord is independent of Discord.</p>
-          <p>© 2026 micknorj · Mick’s Tools · <a href="https://github.com/micknorj/mtcord" target="_blank" rel="noreferrer">GitHub</a></p>
-        </div>
-      </dialog>
+      <AboutDialog dialogRef={aboutRef} />
 
-      <dialog ref={confirmation} className="confirm-dialog" aria-labelledby="delete-title" onCancel={() => setDeleteCandidates(null)}>
-        {deleteCandidates && (
-          <>
-            <h2 id="delete-title">Delete {deleteCandidates.length} {deleteCandidates.length === 1 ? "message" : "messages"}?</h2>
-            <p className="warning">These messages will be permanently deleted from Discord. This action cannot be undone.</p>
-            <div className="dialog-actions">
-              <button type="button" className="button" onClick={() => setDeleteCandidates(null)}>Cancel</button>
-              <button type="button" className="button danger" onClick={() => void confirmDelete()}>Delete {deleteCandidates.length} {deleteCandidates.length === 1 ? "message" : "messages"}</button>
-            </div>
-          </>
-        )}
-      </dialog>
+      <ConfirmDeleteDialog
+        count={deleteCandidates?.length ?? null}
+        onCancel={() => setDeleteCandidates(null)}
+        onConfirm={() => void confirmDelete()}
+      />
     </>
-  );
-}
-
-function MessageRow({ message, channel, showChannel, selected, onSelect }: {
-  message: Message;
-  channel?: Channel;
-  showChannel: boolean;
-  selected: boolean;
-  onSelect: (checked: boolean) => void;
-}) {
-  return (
-    <article className={`message-row${selected ? " selected" : ""}`}>
-      <input className="message-checkbox" type="checkbox" checked={selected} onChange={(event) => onSelect(event.target.checked)} aria-label={`Select message from ${message.author.username}`} />
-      <div className="message-body">
-        <div className="message-meta">
-          <strong>{message.author.global_name ?? message.author.username}</strong>
-          <time dateTime={message.timestamp}>{new Date(message.timestamp).toLocaleString()}</time>
-        </div>
-        {showChannel && channel && <p className="channel-name">#{channelLabel(channel)}</p>}
-        {message.content && <p className="message-content">{message.content}</p>}
-        {message.attachments.length > 0 && (
-          <div className="attachments">
-            {message.attachments.map((attachment) => {
-              const href = safeDiscordUrl(attachment.url) ? attachment.url : undefined;
-              const media = attachmentKind(attachment) === "media";
-              const image = attachment.content_type?.startsWith("image/");
-              return (
-                <a key={attachment.id} className="attachment" href={href} target="_blank" rel="noreferrer" aria-disabled={!href}>
-                  {media && image && href && <img src={href} alt="" loading="lazy" referrerPolicy="no-referrer" />}
-                  <span><strong>{attachment.filename}</strong><small>{media ? "Media" : attachment.content_type || "File"} · {formatBytes(attachment.size)}</small></span>
-                </a>
-              );
-            })}
-          </div>
-        )}
-      </div>
-    </article>
   );
 }
 
 function errorMessage(error: unknown, cancellationDetail = "Operation cancelled"): string {
   if (error instanceof DOMException && error.name === "AbortError") return cancellationDetail;
-  if (error instanceof ApiError && error.status === 401) return "Discord session expired.";
+  if (error instanceof ApiError && error.status === 401) {
+    return "Discord session expired. Refresh Discord and reconnect.";
+  }
   return error instanceof Error ? error.message : "The operation could not be completed.";
 }

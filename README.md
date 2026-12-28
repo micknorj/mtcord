@@ -6,26 +6,30 @@ A Chromium and Firefox extension for searching, exporting, downloading and delet
 
 Download the package for your browser from [GitHub Releases](https://github.com/micknorj/mtcord/releases).
 
-- **Chromium** — Extract the ZIP. Open the browser's extensions page, enable **Developer mode**, select **Load unpacked** and choose the extracted folder containing `manifest.json`. Keep the folder in place while the extension is installed.
-- **Firefox 140+** — Open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on** and select the ZIP. Firefox removes the unsigned extension on restart. Android is outside the supported release targets.
+- **Desktop Chromium** — Extract the ZIP. Open the browser's extensions page, enable **Developer mode**, select **Load unpacked** and choose the extracted folder containing `manifest.json`. Keep the folder in place while the extension is installed.
+- **Desktop Firefox 140+** — Open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on** and select the ZIP. Firefox removes the unsigned extension on restart. Mobile and Android browsers are outside the supported release targets.
 
 ## Use
 
-Open a signed-in Discord tab, select **MTcord** in the browser toolbar and choose **Connect**. Select a server and channels or a direct message. Search by text or date and filter by author, media or files. Use **Load more** to see more results.
+Open a signed-in Discord tab, select **MTcord** in the browser toolbar and choose **Connect** (Firefox may prompt you to grant Discord host permissions on first connect). Select a server and channels or a direct message. Search by text or date and filter by author, media or files, pressing **Enter** or **Search** to run. Use **Load more** to load additional pages.
 
-Select individual messages or all matches, then export their JSON or download their Discord-hosted attachments. Deletion is available for messages you own. MTcord checks ownership and shows the exact count before you confirm. Cancellation stops remaining work.
+MTcord resolves active and archived thread and forum post names so results and exports display readable channel titles instead of raw IDs. Select individual messages or all matches, then export their JSON or download their Discord-hosted attachments.
+
+Deletion is available only for deletable messages you own. MTcord excludes non-deletable system messages, verifies ownership and shows the exact count before you confirm. Deletion runs sequentially and cancellation stops remaining work immediately.
 
 ### Export format
 
-A single-channel export is a JSON file. An export spanning multiple channels is a ZIP with one sanitized folder and `messages.json` per channel. Colliding folder names are disambiguated by channel ID. Messages are ordered oldest first.
+A single-channel export is a JSON file. An export spanning multiple channels or threads is a ZIP archive built asynchronously so the interface stays responsive, with one sanitized folder and `messages.json` per channel. Colliding folder names are disambiguated by channel ID. Messages are ordered oldest first.
 
 `schemaVersion` is `1`. Each document has `server` (an ID and name, or `null` for direct messages), `channel` (an ID and name), and `messages`. Each message includes its ID, author `id`, `username` and `displayName`, timestamps, content, optional reply `messageId` and attachment metadata (`id`, `filename`, `contentType` and `size`). Attachment URLs and bytes are excluded.
 
+Before downloading attachments, MTcord requests fresh Discord CDN URLs for signed links and preserves original sanitized attachment filenames (deduplicating collisions within a folder).
+
 ## Privacy and permissions
 
-When you choose **Connect**, the extension reads the session from your Discord tab and sends API requests directly to Discord. MTcord has no accounts, intermediary server, analytics or persistent application storage. MTcord saves no preferences. The token, results and selections stay in memory until you close the extension page. JSON exports omit credentials and internal state.
+When you choose **Connect**, the extension uses `activeTab` and `scripting` strictly on demand to read the session from an already-open `discord.com` tab and sends API requests directly to Discord. No background content script runs passively on Discord tabs. MTcord has no accounts, intermediary server, telemetry, analytics or persistent application storage. MTcord saves no preferences. The token, results and selections stay in memory until you close the extension page. JSON exports omit credentials and internal state.
 
-The extension uses `activeTab` for toolbar context, `discord.com` for session access and API requests, and `cdn.discordapp.com` and `media.discordapp.net` for attachment previews and downloads. Downloads omit browser credentials. External embedded media is excluded and attachment downloads are limited to 512 MB in memory per operation.
+Host access is limited to `discord.com` (for session access, API requests and attachment URL refresh) and `cdn.discordapp.com` and `media.discordapp.net` (for attachment previews and downloads). On Firefox MV3, host permissions are requested on Connect. Downloads omit browser credentials. External embedded media is excluded and attachment downloads are limited to 512 MB in memory per operation.
 
 MTcord relies on Discord's private user-session interface. Changes to that interface can break compatibility. Discord's normal-account automation policy applies to this integration. [Discord policy](https://support.discord.com/hc/en-us/articles/115002192352-Automated-User-Accounts-Self-Bots)
 

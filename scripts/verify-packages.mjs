@@ -4,7 +4,9 @@ import { resolve } from "node:path";
 import { unzipSync } from "fflate";
 import { root, targets, verifyExtensionFiles, version } from "./release-utils.mjs";
 
-const hashes = new Map(readFileSync(resolve(root, "sha256sums.txt"), "utf8").trim().split(/\r?\n/).map((line) => {
+const lines = readFileSync(resolve(root, "sha256sums.txt"), "utf8").trim().split(/\r?\n/);
+if (lines.length !== targets.length) throw new Error("Expected exactly two release checksums");
+const hashes = new Map(lines.map((line) => {
   const match = /^([a-f0-9]{64})  (mtcord-v[\d.]+-(?:chromium|firefox)\.zip)$/.exec(line);
   if (!match) throw new Error("Malformed checksum entry");
   return [match[2], match[1]];

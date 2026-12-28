@@ -1,6 +1,13 @@
 import type { ManifestV3Export } from "@crxjs/vite-plugin";
 import packageInfo from "../package.json" with { type: "json" };
 
+const EXTENSION_ICONS = {
+  "16": "icons/icon-16.png",
+  "32": "icons/icon-32.png",
+  "48": "icons/icon-48.png",
+  "128": "icons/icon-128.png",
+} as const;
+
 export default function createManifest(target?: string): ManifestV3Export {
   const isFirefox = target === "firefox";
   const manifest = {
@@ -9,7 +16,8 @@ export default function createManifest(target?: string): ManifestV3Export {
     short_name: "MTcord",
     version: packageInfo.version,
     description: "Browse, export, download, and delete your Discord messages.",
-    permissions: ["activeTab"],
+    icons: { ...EXTENSION_ICONS },
+    permissions: ["activeTab", "scripting"],
     host_permissions: [
       "https://discord.com/*",
       "https://cdn.discordapp.com/*",
@@ -20,6 +28,7 @@ export default function createManifest(target?: string): ManifestV3Export {
       : { service_worker: "src/background.ts", type: "module" },
     action: {
       default_title: "Open MTcord",
+      default_icon: { ...EXTENSION_ICONS },
     },
     content_scripts: [
       {
@@ -41,7 +50,6 @@ export default function createManifest(target?: string): ManifestV3Export {
               },
               strict_min_version: "140.0",
             },
-            gecko_android: { strict_min_version: "142.0" },
           },
         }
       : {}),

@@ -11,6 +11,21 @@ const MEDIA_EXTENSIONS = new Set([
   "avif", "bmp", "gif", "heic", "jpeg", "jpg", "png", "svg", "webp",
   "m4a", "mkv", "mov", "mp3", "mp4", "ogg", "opus", "wav", "webm",
 ]);
+const COMPRESSED_MEDIA_EXTENSIONS = new Set([
+  "jpg", "jpeg", "png", "gif", "webp", "avif", "heic",
+  "mp4", "webm", "mov", "mkv",
+  "mp3", "ogg", "opus", "m4a", "zip",
+]);
+const DATE_BOUND_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+const DISCORD_EPOCH_MS = 1420070400000n;
+
+export const NON_DELETABLE_MESSAGE_TYPES: ReadonlySet<number> = new Set([
+  1, 2, 3, 4, 5, 14, 15, 16, 17, 21, 32, 38, 39,
+]);
+
+export function isDeletableMessage(message: Message): boolean {
+  return message.type === undefined || !NON_DELETABLE_MESSAGE_TYPES.has(message.type);
+}
 
 export function attachmentKind(attachment: Attachment): AttachmentKind {
   const type = attachment.content_type?.toLowerCase() ?? "";
@@ -19,15 +34,53 @@ export function attachmentKind(attachment: Attachment): AttachmentKind {
   return MEDIA_EXTENSIONS.has(extension) ? "media" : "file";
 }
 
+export function isCompressedMedia(filename: string): boolean {
+  const extension = extensionOf(filename).slice(1).toLowerCase();
+  return COMPRESSED_MEDIA_EXTENSIONS.has(extension);
+}
+
+export function parseDateBound(date: string, endOfDay = false): number | null {
+  const match = DATE_BOUND_PATTERN.exec(date);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const ms = Date.UTC(
+    year,
+    month - 1,
+    day,
+    endOfDay ? 23 : 0,
+    endOfDay ? 59 : 0,
+    endOfDay ? 59 : 0,
+    endOfDay ? 999 : 0,
+  );
+  const check = new Date(ms);
+  if (
+    check.getUTCFullYear() !== year
+    || check.getUTCMonth() !== month - 1
+    || check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return ms;
+}
+
 export function applyLocalFilters(
   messages: Message[],
   criteria: SearchCriteria,
   currentUserId: string,
 ): Message[] {
+  const fromMs = criteria.fromDate ? parseDateBound(criteria.fromDate, false) : null;
+  const toMs = criteria.toDate ? parseDateBound(criteria.toDate, true) : null;
+
   return messages.filter((message) => {
     if (criteria.myMessagesOnly && message.author.id !== currentUserId) return false;
-    if (criteria.fromDate && message.timestamp < `${criteria.fromDate}T00:00:00.000Z`) return false;
-    if (criteria.toDate && message.timestamp > `${criteria.toDate}T23:59:59.999Z`) return false;
+    if (fromMs !== null || toMs !== null) {
+      const timestampMs = Date.parse(message.timestamp);
+      if (Number.isNaN(timestampMs)) return false;
+      if (fromMs !== null && timestampMs < fromMs) return false;
+      if (toMs !== null && timestampMs > toMs) return false;
+    }
     if (!criteria.media && !criteria.files) return true;
     const kinds = new Set(message.attachments.map(attachmentKind));
     return (criteria.media && kinds.has("media")) || (criteria.files && kinds.has("file"));
@@ -38,12 +91,20 @@ export function uniqueMessages(messages: Message[]): Message[] {
   const map = new Map<string, Message>();
   for (const message of messages) map.set(message.id, message);
   return [...map.values()].sort(
-    (a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp),
+    (a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0),
   );
 }
 
 export function deletionCandidates(messages: Message[], currentUserId: string): Message[] {
-  return messages.filter((message) => message.author.id === currentUserId);
+  return messages.filter(
+    (message) => message.author.id === currentUserId && isDeletableMessage(message),
+  );
+}
+
+export function buildChannelMap(channels: Iterable<Channel>): Map<string, Channel> {
+  const map = new Map<string, Channel>();
+  for (const channel of channels) map.set(channel.id, channel);
+  return map;
 }
 
 export function channelLabel(channel: Channel): string {
@@ -73,6 +134,27 @@ export function extensionOf(filename: string): string {
   return match ? `.${match[1].toLowerCase()}` : "";
 }
 
+export function sanitizedAttachmentFilename(attachment: Attachment): string {
+  return sanitizeFilename(attachment.filename, "attachment");
+}
+
+export function uniquePath(
+  baseFilename: string,
+  usedPaths: Set<string>,
+  folder = "",
+): string {
+  const ext = extensionOf(baseFilename);
+  const stem = ext ? baseFilename.slice(0, -ext.length) : baseFilename;
+  let candidate = `${folder}${baseFilename}`;
+  let duplicate = 2;
+  while (usedPaths.has(candidate)) {
+    candidate = `${folder}${stem}-${duplicate}${ext}`;
+    duplicate += 1;
+  }
+  usedPaths.add(candidate);
+  return candidate;
+}
+
 export function attachmentFilename(
   message: Message,
   attachment: Attachment,
@@ -100,9 +182,16 @@ export function formatBytes(bytes: number): string {
 }
 
 export function toSnowflake(date: string, endOfDay = false): string {
-  const suffix = endOfDay ? "T23:59:59.999Z" : "T00:00:00.000Z";
-  const milliseconds = BigInt(new Date(`${date}${suffix}`).getTime());
-  return ((milliseconds - 1420070400000n) << 22n).toString();
+  const parsed = parseDateBound(date, endOfDay);
+  let ms = parsed;
+  if (ms === null) {
+    const suffix = endOfDay ? "T23:59:59.999Z" : "T00:00:00.000Z";
+    const withSuffix = Date.parse(`${date}${suffix}`);
+    ms = Number.isFinite(withSuffix) ? withSuffix : Date.parse(date);
+  }
+  if (!Number.isFinite(ms)) return "0";
+  const delta = BigInt(Math.trunc(ms)) - DISCORD_EPOCH_MS;
+  return (delta > 0n ? delta << 22n : 0n).toString();
 }
 
 export function safeDiscordUrl(value: string): boolean {

@@ -27,7 +27,7 @@ for (const target of targets) {
   files["design-sha256.txt"] = new TextEncoder().encode(designHashes(files));
   verifyExtensionFiles(files, target);
   const filename = `mtcord-v${version}-${target}.zip`;
-  const zip = zipSync(files, { level: 9, mtime: new Date(2000, 0, 1) });
+  const zip = zipSync(files, { level: 9, mtime: new Date(Date.UTC(2000, 0, 1)) });
   writePackage(filename, zip);
   hashes.push(`${createHash("sha256").update(zip).digest("hex")}  ${filename}`);
   console.log(`Packaged ${filename} (${zip.length} bytes)`);
